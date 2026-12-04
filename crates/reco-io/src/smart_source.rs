@@ -50,6 +50,8 @@ pub struct SmartFileSource {
 
 enum SourceMode {
     Cpu(crate::adapters::FfmpegFileSource),
+    #[cfg(all(target_os = "linux", feature = "gstreamer"))]
+    Jetson(Box<crate::gstreamer::jetson_file::StereoDecoder>),
     #[cfg(target_os = "linux")]
     GpuZeroCopy(Box<LinuxZeroCopyState>),
     #[cfg(target_os = "macos")]
@@ -130,6 +132,25 @@ struct LinuxZeroCopyState {
 }
 
 impl SmartFileSource {
+    #[cfg(all(target_os = "linux", feature = "gstreamer"))]
+    pub(crate) fn open_jetson(
+        left: &crate::InputPath,
+        right: &crate::InputPath,
+        offset: i64,
+    ) -> Result<Self, SourceError> {
+        let decoder = crate::gstreamer::jetson_file::StereoDecoder::open(left, right, offset)?;
+        Ok(Self {
+            info: decoder.info(),
+            full_range: decoder.full_range(),
+            mode: SourceMode::Jetson(Box::new(decoder)),
+            pixel_format: GpuPixelFormat::Nv12,
+            left_rotation: 0,
+            right_rotation: 0,
+            decode_mode: "nvv4l2decoder (Jetson, I420 upload)",
+            exhausted: false,
+        })
+    }
+
     /// Open a stereo file source with automatic backend selection.
     ///
     /// Probes the left video for metadata (resolution, codec, rotation,
@@ -608,6 +629,12 @@ impl FrameSource for SmartFileSource {
 
     fn next_frame(&mut self) -> Result<Option<StereoFrame>, SourceError> {
         match &mut self.mode {
+            #[cfg(all(target_os = "linux", feature = "gstreamer"))]
+            SourceMode::Jetson(decoder) => {
+                let pair = decoder.next_pair()?;
+                self.exhausted = pair.is_none();
+                Ok(pair.map(StereoFrame::Yuv420p))
+            }
             SourceMode::Cpu(source) => {
                 let frame = source.next_frame()?;
                 if frame.is_none() {
@@ -676,11 +703,17 @@ impl FrameSource for SmartFileSource {
     }
 
     fn is_gpu_resident(&self) -> bool {
+        #[cfg(all(target_os = "linux", feature = "gstreamer"))]
+        if matches!(self.mode, SourceMode::Jetson(_)) {
+            return false;
+        }
         !matches!(self.mode, SourceMode::Cpu(_))
     }
 
     fn skip_frames(&mut self, count: u64) -> Result<u64, SourceError> {
         match &mut self.mode {
+            #[cfg(all(target_os = "linux", feature = "gstreamer"))]
+            SourceMode::Jetson(decoder) => decoder.skip_pairs(count),
             #[cfg(target_os = "linux")]
             SourceMode::GpuZeroCopy(state) => {
                 let rx = state
@@ -752,6 +785,8 @@ impl FrameSource for SmartFileSource {
         // implement `try_next_frame`, so their local flag is sufficient).
         match &self.mode {
             SourceMode::Cpu(source) => self.exhausted || source.is_exhausted(),
+            #[cfg(all(target_os = "linux", feature = "gstreamer"))]
+            SourceMode::Jetson(_) => self.exhausted,
             #[cfg(target_os = "linux")]
             SourceMode::GpuZeroCopy(_) => self.exhausted,
             #[cfg(target_os = "macos")]

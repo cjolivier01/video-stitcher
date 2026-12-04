@@ -530,7 +530,7 @@ struct SilentAudio {
 /// For a chained recording the segments are copied back-to-back: when the
 /// current segment's audio ends, the next opens and its timestamps are
 /// shifted by `segment_offset` so the output audio is gapless.
-struct AudioPassthrough {
+pub(crate) struct AudioPassthrough {
     ictx: format::context::Input,
     /// Audio stream index in the current input file.
     input_stream_index: usize,
@@ -545,6 +545,8 @@ struct AudioPassthrough {
     start_time_secs: f64,
     /// Whether all segments have been read.
     exhausted: bool,
+    /// First rebased packet past the current video clock, held for the next write.
+    pending_packet: Option<ffmpeg::Packet>,
     /// Remaining chained segments to copy after the current one ends.
     remaining_segments: std::collections::VecDeque<std::path::PathBuf>,
     /// Output-timebase shift added to the current segment's timestamps so
@@ -902,16 +904,35 @@ impl VideoEncoder {
     /// Set up audio passthrough by adding an audio stream to the output context.
     ///
     /// Called before `write_header`. Returns `None` if no audio stream found.
-    fn setup_audio_stream(
+    pub(crate) fn setup_audio_stream(
         octx: &mut format::context::Output,
         sources: &[PathBuf],
         start_time_secs: f64,
     ) -> Result<Option<AudioPassthrough>, EncodeError> {
-        let Some((source_path, rest)) = sources.split_first() else {
+        let Some((mut source_path, mut rest)) = sources.split_first() else {
             return Ok(None);
         };
         let mut ictx = format::input(source_path)?;
-        let start_time_secs = sanitize_audio_start_time(start_time_secs);
+        let mut start_time_secs = sanitize_audio_start_time(start_time_secs);
+        // A trim can begin beyond the first chapter. Use the video timeline
+        // to select the matching audio chapter before seeking within it.
+        while let Some((next, remaining)) = rest.split_first() {
+            let duration = ictx
+                .streams()
+                .best(ffmpeg::media::Type::Video)
+                .filter(|s| s.duration() > 0)
+                .map_or_else(
+                    || ictx.duration() as f64 / f64::from(ffmpeg::ffi::AV_TIME_BASE),
+                    |s| s.duration() as f64 * f64::from(s.time_base()),
+                );
+            if duration <= 0.0 || start_time_secs < duration {
+                break;
+            }
+            start_time_secs -= duration;
+            source_path = next;
+            rest = remaining;
+            ictx = format::input(next)?;
+        }
 
         let audio_stream = ictx.streams().best(ffmpeg::media::Type::Audio);
 
@@ -972,6 +993,7 @@ impl VideoEncoder {
             output_time_base,
             start_time_secs,
             exhausted: false,
+            pending_packet: None,
             remaining_segments: rest.iter().cloned().collect(),
             segment_offset: 0,
             next_offset: 0,
@@ -1087,12 +1109,20 @@ impl VideoEncoder {
     /// Reads audio packets from the input and writes those whose timestamp
     /// falls within `max_pts` (in the output time base). Stops when audio
     /// is exhausted or exceeds the limit.
-    fn forward_audio_packets_until(&mut self, max_pts: i64) -> Result<(), EncodeError> {
-        let Some(ref mut audio) = self.audio else {
-            return Ok(());
-        };
+    fn forward_audio_packets_until(
+        octx: &mut format::context::Output,
+        audio: &mut AudioPassthrough,
+        max_pts: i64,
+    ) -> Result<(), EncodeError> {
         if audio.exhausted {
             return Ok(());
+        }
+        if let Some(packet) = audio.pending_packet.take() {
+            if packet.pts().is_some_and(|pts| pts >= max_pts) {
+                audio.pending_packet = Some(packet);
+                return Ok(());
+            }
+            packet.write_interleaved(octx)?;
         }
         // Start-time trim is expressed in the (fixed) output time base.
         let start_pts = seconds_to_pts(audio.start_time_secs, audio.output_time_base);
@@ -1154,12 +1184,12 @@ impl VideoEncoder {
                     }
 
                     // Stop if this audio packet is beyond the video duration.
-                    if packet.pts().is_some_and(|pts| pts > max_pts) {
-                        audio.exhausted = true;
+                    if packet.pts().is_some_and(|pts| pts >= max_pts) {
+                        audio.pending_packet = Some(packet);
                         break;
                     }
 
-                    packet.write_interleaved(&mut self.octx)?;
+                    packet.write_interleaved(octx)?;
                 }
                 Err(ffmpeg::Error::Eof) => {
                     // Current segment done; continue with the next chained one.
@@ -1168,7 +1198,7 @@ impl VideoEncoder {
                         break;
                     }
                 }
-                Err(_) => break,
+                Err(e) => return Err(e.into()),
             }
         }
         Ok(())
@@ -1459,14 +1489,8 @@ impl VideoEncoder {
         self.receive_and_write_packets()?;
 
         // Forward audio packets trimmed to the video duration.
-        if self.audio.is_some() {
-            let audio_tb = self.audio.as_ref().unwrap().output_time_base;
-            let video_duration_pts = self.frame_count
-                * i64::from(self.encoder_time_base.numerator())
-                * i64::from(audio_tb.denominator())
-                / (i64::from(self.encoder_time_base.denominator())
-                    * i64::from(audio_tb.numerator()).max(1));
-            self.forward_audio_packets_until(video_duration_pts)?;
+        if let Some(audio) = self.audio.as_mut() {
+            audio.copy_for_video(&mut self.octx, self.frame_count, self.encoder_time_base)?;
         }
 
         // Finalize stream output (non-fatal).
@@ -1533,6 +1557,24 @@ impl VideoEncoder {
             packet.write_interleaved(&mut self.octx)?;
         }
         Ok(())
+    }
+}
+
+impl AudioPassthrough {
+    /// Copy the selected camera audio through the end of the encoded video.
+    pub(crate) fn copy_for_video(
+        &mut self,
+        out: &mut format::context::Output,
+        frames: i64,
+        video_tb: Rational,
+    ) -> Result<(), EncodeError> {
+        self.output_time_base = out
+            .stream(self.output_stream_index)
+            .ok_or(ffmpeg::Error::StreamNotFound)?
+            .time_base();
+        let end = frames * i64::from(video_tb.0) * i64::from(self.output_time_base.1)
+            / (i64::from(video_tb.1) * i64::from(self.output_time_base.0).max(1));
+        VideoEncoder::forward_audio_packets_until(out, self, end)
     }
 }
 
