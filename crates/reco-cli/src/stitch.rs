@@ -59,6 +59,9 @@ pub struct StitchArgs<'a> {
     pub allow_no_tracking: bool,
     /// Force CPU decode to enable ORT CPU detection without TensorRT.
     pub no_zero_copy: bool,
+    /// Require NVIDIA's Jetson V4L2 video codecs.
+    #[cfg(all(target_os = "linux", feature = "gstreamer"))]
+    pub jetson: bool,
     /// Path for pipeline event JSONL output.
     pub events_path: Option<&'a str>,
     /// Precomputed trajectory CSV (overrides AI panner).
@@ -105,10 +108,7 @@ pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow
             .map(std::path::PathBuf::from)
             .collect();
         if parts.len() > 1 {
-            log::info!(
-                "CLI input: {} segments, chaining via concat demuxer",
-                parts.len()
-            );
+            log::info!("CLI input: chaining {} video segments", parts.len());
             reco_io::stitch_job::InputPath::Chained(parts)
         } else {
             reco_io::stitch_job::InputPath::Single(std::path::PathBuf::from(s))
@@ -145,6 +145,10 @@ pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow
     }
     if args.no_zero_copy {
         job = job.force_cpu_decode();
+    }
+    #[cfg(all(target_os = "linux", feature = "gstreamer"))]
+    if args.jetson {
+        job = job.jetson();
     }
     // Lookahead only helps when an AI panner drives the camera: it buffers
     // future frames so the panner can lead and the loop can centered-smooth.

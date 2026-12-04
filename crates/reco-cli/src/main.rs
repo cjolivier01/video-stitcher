@@ -256,6 +256,11 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         no_zero_copy: bool,
 
+        /// Use Jetson's nvv4l2decoder and hardware encoder for H.264/HEVC MP4 files.
+        #[cfg(all(target_os = "linux", feature = "gstreamer"))]
+        #[arg(long, conflicts_with_all = ["no_zero_copy", "encoder", "preset"])]
+        jetson: bool,
+
         /// Record pipeline events (detections, filter decisions, pan
         /// decisions) to a JSONL file for offline analysis.
         #[arg(long)]
@@ -772,6 +777,8 @@ fn main() -> anyhow::Result<()> {
             replay_scale,
             allow_no_tracking,
             no_zero_copy,
+            #[cfg(all(target_os = "linux", feature = "gstreamer"))]
+            jetson,
             events,
             trajectory,
             panner_config,
@@ -803,6 +810,8 @@ fn main() -> anyhow::Result<()> {
                 replay_scale,
                 allow_no_tracking,
                 no_zero_copy,
+                #[cfg(all(target_os = "linux", feature = "gstreamer"))]
+                jetson,
                 events_path: events.as_deref(),
                 trajectory_path: trajectory.as_deref(),
                 panner_config_path: panner_config.as_deref(),

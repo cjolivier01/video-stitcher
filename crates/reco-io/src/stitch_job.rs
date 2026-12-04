@@ -72,6 +72,8 @@ pub struct StitchJob {
     /// Force CPU decode instead of GPU zero-copy. Needed when ORT
     /// CPU detection is wanted but TensorRT is not available.
     force_cpu_decode: bool,
+    #[cfg(all(target_os = "linux", feature = "gstreamer"))]
+    jetson: bool,
 
     /// Lookahead buffer depth in seconds. When > 0, the session
     /// decodes N frames ahead to give the panner future context.
@@ -262,6 +264,8 @@ impl StitchJob {
             #[cfg(feature = "stacked-output")]
             replay_recording: None,
             force_cpu_decode: false,
+            #[cfg(all(target_os = "linux", feature = "gstreamer"))]
+            jetson: false,
             lookahead_secs: 0.0,
             events_path: None,
         }
@@ -461,6 +465,13 @@ impl StitchJob {
         self
     }
 
+    /// Require Jetson's GStreamer hardware decoder and encoder for MP4 stitching.
+    #[cfg(all(target_os = "linux", feature = "gstreamer"))]
+    pub fn jetson(mut self) -> Self {
+        self.jetson = true;
+        self
+    }
+
     /// Set the lookahead buffer depth in seconds.
     pub fn lookahead(mut self, seconds: f64) -> Self {
         self.lookahead_secs = seconds;
@@ -571,12 +582,30 @@ impl StitchJob {
         let gpu_name = gpu.gpu_name().to_string();
 
         log::debug!("StitchJob::run: force_cpu_decode={}", self.force_cpu_decode);
-        let mut source = if self.force_cpu_decode {
-            log::info!("Force CPU decode: zero-copy disabled by --no-zero-copy");
-            crate::SmartFileSource::open_cpu_only(&self.left, &self.right, effective_sync)?
-        } else {
-            crate::SmartFileSource::open(&self.left, &self.right, &gpu, effective_sync)?
+        let open_source = || {
+            if self.force_cpu_decode {
+                log::info!("Force CPU decode: zero-copy disabled by --no-zero-copy");
+                crate::SmartFileSource::open_cpu_only(&self.left, &self.right, effective_sync)
+            } else {
+                crate::SmartFileSource::open(&self.left, &self.right, &gpu, effective_sync)
+            }
         };
+        #[cfg(all(target_os = "linux", feature = "gstreamer"))]
+        let mut source = if self.jetson {
+            if self.force_cpu_decode
+                || self.encoder_name.is_some()
+                || self.preset.is_some()
+                || !matches!(self.codec, Codec::H264 | Codec::HEVC)
+                || self.format != Format::Mp4
+            {
+                return Err(StitchError::Other("Jetson requires H.264 or HEVC in MP4 with native decoder and encoder selection".into()));
+            }
+            crate::SmartFileSource::open_jetson(&self.left, &self.right, effective_sync)?
+        } else {
+            open_source()?
+        };
+        #[cfg(not(all(target_os = "linux", feature = "gstreamer")))]
+        let mut source = open_source()?;
         let info = source.info();
         let (out_w, out_h) = self.resolution.unwrap_or((1920, 1080));
         if self.resolution.is_none() {
@@ -623,9 +652,7 @@ impl StitchJob {
 
         // Configure lookahead buffer if requested.
         if self.lookahead_secs > 0.0 {
-            let fps = crate::adapters::FfmpegFileSource::frame_rate(self.left.first_path())
-                .map(|(n, d)| if d != 0 { n as f64 / d as f64 } else { 30.0 })
-                .unwrap_or(30.0);
+            let fps = info.fps;
             let frames = (self.lookahead_secs * fps).round() as usize;
             session.set_lookahead(frames);
         }
@@ -655,7 +682,12 @@ impl StitchJob {
         // camera silently drifts out of sync over a match (#315). 0.5 fps
         // tolerance absorbs probe rounding (30000/1001 vs 30/1) without
         // letting 25-vs-30 or 30-vs-60 setups through.
-        if info.fps > 0.0
+        #[cfg(all(target_os = "linux", feature = "gstreamer"))]
+        let check_ffmpeg_rate = !self.jetson;
+        #[cfg(not(all(target_os = "linux", feature = "gstreamer")))]
+        let check_ffmpeg_rate = true;
+        if check_ffmpeg_rate
+            && info.fps > 0.0
             && let Ok((n, d)) =
                 crate::adapters::FfmpegFileSource::frame_rate(self.right.first_path())
             && d != 0
@@ -680,11 +712,7 @@ impl StitchJob {
             Bitrate::Quality(q) => crate::ffmpeg::encoder::Quality::from(*q),
             Bitrate::Crf(_) => crate::ffmpeg::encoder::Quality::Balanced,
         };
-        let fps = if info.fps > 0.0 {
-            info.fps as f64
-        } else {
-            30.0
-        };
+        let fps = if info.fps > 0.0 { info.fps } else { 30.0 };
         let start_secs = self
             .start_time
             .filter(|secs| secs.is_finite() && *secs > 0.0)
@@ -722,16 +750,36 @@ impl StitchJob {
             gop_size: None,
             stream_url: None,
         };
-        let encoder = crate::adapters::FfmpegFileEncoder::new(
-            &self.output,
-            out_w,
-            out_h,
-            (fps_rational.0, fps_rational.1),
-            &enc_config,
-        )?;
-        let enc_name = encoder.encoder_name().to_string();
+        let ffmpeg_encoder = || -> Result<_, StitchError> {
+            let encoder = crate::adapters::FfmpegFileEncoder::new(
+                &self.output,
+                out_w,
+                out_h,
+                (fps_rational.0, fps_rational.1),
+                &enc_config,
+            )?;
+            let enc_name = encoder.encoder_name().to_string();
+            Ok((
+                Box::new(encoder) as Box<dyn reco_core::encoder::Encoder>,
+                enc_name,
+            ))
+        };
+        #[cfg(all(target_os = "linux", feature = "gstreamer"))]
+        let (encoder, enc_name) = if self.jetson {
+            crate::gstreamer::jetson_file::encoder(
+                &self.output,
+                out_w,
+                out_h,
+                fps_rational,
+                &enc_config,
+            )?
+        } else {
+            ffmpeg_encoder()?
+        };
+        #[cfg(not(all(target_os = "linux", feature = "gstreamer")))]
+        let (encoder, enc_name) = ffmpeg_encoder()?;
         session.telemetry_mut().set_encoder_name(enc_name.clone());
-        session.set_encoder(Box::new(encoder), 2);
+        session.set_encoder(encoder, 2);
 
         #[cfg(feature = "stacked-output")]
         if let Some(ref mut cfg) = self.replay_recording {

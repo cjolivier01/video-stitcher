@@ -835,48 +835,26 @@ mod nvmm_source {
 mod tests {
     use super::validate_device_string;
 
-    // Helper: on non-Jetson Linux builds (the CI environment), V4L2 rules apply.
-    // On macOS/Windows CI the numeric rules apply. We test the logic that is
-    // actually compiled in, plus explicitly call the Tegra/numeric branch via
-    // the shared predicate (numeric-only) which is the same for all three
-    // non-V4L2 platforms.
-
-    /// Numeric strings must be accepted on every non-V4L2 platform.
+    /// Tegra, macOS, and Windows use numeric camera indices. Desktop Linux uses V4L2 paths.
     #[test]
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    fn numeric_index_accepted() {
-        assert!(validate_device_string("0").is_ok());
-        assert!(validate_device_string("1").is_ok());
-        assert!(validate_device_string("12").is_ok());
+    fn platform_device_names() {
+        let numeric = super::is_tegra() || cfg!(any(target_os = "macos", target_os = "windows"));
+        for device in ["0", "1", "12"] {
+            assert_eq!(validate_device_string(device).is_ok(), numeric, "{device}");
+        }
+        for device in ["/dev/video0", "/dev/video1", "/dev/video10"] {
+            assert_eq!(validate_device_string(device).is_ok(), !numeric, "{device}");
+        }
     }
 
-    /// Non-numeric strings must be rejected on macOS/Windows.
+    /// Reject malformed names on every capture backend.
     #[test]
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    fn non_numeric_rejected_on_non_linux() {
-        assert!(validate_device_string("").is_err());
-        assert!(validate_device_string("cam0").is_err());
-        assert!(validate_device_string("0 ! fakesrc").is_err());
-        assert!(validate_device_string("/dev/video0").is_err());
-    }
-
-    /// Valid V4L2 paths must be accepted on Linux (non-Tegra).
-    #[test]
-    #[cfg(target_os = "linux")]
-    fn v4l2_path_accepted() {
-        assert!(validate_device_string("/dev/video0").is_ok());
-        assert!(validate_device_string("/dev/video1").is_ok());
-        assert!(validate_device_string("/dev/video10").is_ok());
-    }
-
-    /// Injection attempts and malformed paths must be rejected on Linux.
-    #[test]
-    #[cfg(target_os = "linux")]
-    fn injection_rejected_on_linux() {
+    fn malformed_devices_rejected() {
         assert!(validate_device_string("").is_err());
         assert!(validate_device_string("/dev/video").is_err()); // no trailing digit
         assert!(validate_device_string("/dev/video0 ! fakesrc").is_err());
-        assert!(validate_device_string("0").is_err()); // numeric-only not valid for V4L2
+        assert!(validate_device_string("0 ! fakesrc").is_err());
+        assert!(validate_device_string("cam0").is_err());
         assert!(validate_device_string("/dev/video0a").is_err());
         assert!(validate_device_string("/dev/../etc/passwd").is_err());
         assert!(validate_device_string("video0").is_err());

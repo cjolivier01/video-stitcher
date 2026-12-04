@@ -12,5 +12,7 @@
 //! on Jetson for lower latency.
 
 pub mod camera;
+#[cfg(all(target_os = "linux", feature = "ffmpeg"))]
+pub(crate) mod jetson_file;
 #[cfg(target_os = "linux")]
 pub mod nvmm;
