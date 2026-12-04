@@ -12,12 +12,14 @@ FFMPEG_PREFIX ?= $(RECO_CACHE_ROOT)/reco/ffmpeg-$(HOST_OS)-$(HOST_ARCH)-r$(FFMPE
 # nothing anywhere else. scripts/setup_ffmpeg.sh has the details.
 CARGO_RUN := "$(FFMPEG_PREFIX)/run" $(CARGO)
 
-# A debug link of this workspace takes 1-3 GB of RAM, and Cargo's default of
-# one job per CPU runs that many at once. On a host that cannot hold them the
-# kernel kills desktop processes before it kills a linker. So a host with less
-# than 3 GiB of RAM per CPU defaults to one job per 3 GiB.
+# Debug links bound the memory a build needs: reco-gui's takes about 4 GB of
+# RAM with its rustc, the others 1-2 GB each, and Cargo's default of one job
+# per CPU runs that many at once. On a host that cannot hold them the kernel
+# kills desktop processes before it kills a linker. So where one job per CPU
+# does not fit, the default is one job per 2 GiB of RAM beyond the first 4 GiB,
+# and at least one.
 LOW_MEMORY_JOBS := $(shell awk -v cpus="$$(getconf _NPROCESSORS_ONLN 2>/dev/null)" \
-	'/^MemTotal:/ { jobs = int($$2 / 3145728); if (jobs < 1) jobs = 1; if (cpus > jobs) print jobs }' \
+	'/^MemTotal:/ { jobs = int(($$2 - 4194304) / 2097152); if (jobs < 1) jobs = 1; if (cpus > jobs) print jobs }' \
 	/proc/meminfo 2>/dev/null)
 
 # Forward `make -j N` to Cargo as -j N. GNU make normalizes -jN/-j N/--jobs=N
@@ -28,6 +30,9 @@ LOW_MEMORY_JOBS := $(shell awk -v cpus="$$(getconf _NPROCESSORS_ONLN 2>/dev/null
 MAKE_JOBS_FLAG = $(firstword $(filter -j%,$(MAKEFLAGS)))
 CARGO_JOBS ?= $(if $(MAKE_JOBS_FLAG),$(patsubst -j%,%,$(MAKE_JOBS_FLAG)),$(LOW_MEMORY_JOBS))
 CARGO_JOBS_FLAG = $(if $(strip $(CARGO_JOBS)),-j $(strip $(CARGO_JOBS)),)
+# `make cargo` gets the same count through the environment, since its arguments
+# need not be a command that takes -j. A -j among them still wins.
+CARGO_JOBS_ENV = $(if $(strip $(CARGO_JOBS)),CARGO_BUILD_JOBS=$(strip $(CARGO_JOBS)),)
 
 all: print_targets
 
@@ -67,7 +72,7 @@ run-gui: deps
 	$(CARGO_RUN) run --profile $(BUILD_PROFILE) -p reco-gui $(CARGO_JOBS_FLAG)
 
 cargo: deps
-	$(CARGO_RUN) $(ARGS)
+	$(CARGO_JOBS_ENV) $(CARGO_RUN) $(ARGS)
 
 test: deps
 	$(CARGO_RUN) test --workspace $(CARGO_JOBS_FLAG)
