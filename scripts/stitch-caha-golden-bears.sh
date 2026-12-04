@@ -12,7 +12,9 @@ set -euo pipefail
 readonly REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 readonly GAME_DIR="${GAME_DIR:-$HOME/Videos/caha-golden-bears}"
 readonly STATE_DIR="$GAME_DIR/reco"
-readonly CALIBRATION="$STATE_DIR/caha-golden-bears-match.json"
+# The suffix ties the calibration artifact to the measured one-frame sync.
+# It avoids reusing the earlier calibration file made with a different offset.
+readonly CALIBRATION="$STATE_DIR/caha-golden-bears-match-sync-minus-1.json"
 readonly OUTPUT_TEMPLATE="${OUTPUT:-$GAME_DIR/caha-golden-bears-reco-4k.mp4}"
 # Hockeymon reports frames. The same sound lands ~17.6 ms later in the left
 # file, so skip one left frame at 60000/1001 fps.

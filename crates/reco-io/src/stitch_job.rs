@@ -1039,7 +1039,11 @@ impl StitchJob {
         // Skipped when the caller asked for 0 frames (max_frames=0 or
         // duration=0 short-circuit) because an empty output is the
         // requested outcome.
-        if frame_count > 0 {
+        #[cfg(all(target_os = "linux", feature = "gstreamer"))]
+        let should_probe_output = !self.jetson;
+        #[cfg(not(all(target_os = "linux", feature = "gstreamer")))]
+        let should_probe_output = true;
+        if frame_count > 0 && should_probe_output {
             let output_path = self.output.clone();
             match crate::ffmpeg::decoder::VideoDecoder::open(&output_path) {
                 Ok(d) => {
